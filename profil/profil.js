@@ -4,6 +4,12 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/13.0.0/firebas
 import { getFirestore, doc, getDoc, getDocs, collection } from "https://www.gstatic.com/firebasejs/13.0.0/firebase-firestore-lite.js";
 import { firebaseConfig } from "../firebase-settings.js";
 
+const loadScript = src => new Promise((ok, fail) => {
+  const s = document.createElement('script');
+  s.src = src; s.onload = ok; s.onerror = fail;
+  document.head.append(s);
+});
+
 const msg = text => { const el = document.getElementById('pubMsg'); el.textContent = text; el.hidden = false; };
 
 async function load() {
@@ -20,6 +26,10 @@ async function load() {
     ]);
     if (!main.exists()) return msg('Ten użytkownik nie udostępnia profilu publicznego.');
     const m = main.data();
+    // Dane mogą być w nowszym formacie niż widok z pamięci podręcznej przeglądarki – wtedy pobierz świeży view.js
+    // (inny adres = pomija starą kopię), zanim cokolwiek narysujemy.
+    const need = m.Ustawienia?.v || 1;
+    if ((window.PublicView?.VERSION || 0) < need) await loadScript(`view.js?fresh=${need}`);
     window.PublicView.mount({ nick: m.Nick || nick, main: m, docs: Object.fromEntries(data.docs.map(d => [d.id, d.data()])) });
   } catch (e) {
     console.error(e);
