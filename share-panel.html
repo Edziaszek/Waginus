@@ -14,6 +14,7 @@
     ['current', 'Aktualna waga'], ['max', 'Najwyższa waga w bazie'], ['lost', 'Ile kg schudnięte (od najwyższej wagi)'],
     ['bmi', 'BMI'], ['state', 'Stan wg BMI'], ['toNext', 'Ile kg brakuje do kolejnego stopnia']
   ];
+  const FORMAT = 2;   // wersja formatu danych publicznych (widok profilu porównuje ją ze swoją wersją)
   const SEX = { M: 'mężczyzna', K: 'kobieta', I: 'inna / nie podaję' };
 
   let pub = null, cfg = null, loaded = false, syncing = false, again = false, saveTimer = 0, syncTimer = 0, status = { text: '', bad: false };
@@ -192,7 +193,7 @@
         if (force || H[id] !== newH[id]) upserts[id] = data;
       }
       for (const id of Object.keys(H)) if (!(id in snap.docs)) deletes.push(id);
-      const meta = { Nick: snap.Nick, Plec: snap.Plec, Ustawienia: cfg }, HM = hash(meta);
+      const meta = { Nick: snap.Nick, Plec: snap.Plec, Ustawienia: { ...cfg, v: FORMAT } }, HM = hash(meta);
       if (!force && !Object.keys(upserts).length && !deletes.length && pub.HM === HM) return;   // nic się nie zmieniło
 
       const main = { ...meta, H: newH, HM, Zaktualizowano: Date.now() };
@@ -329,7 +330,7 @@
   async function create() {
     const now = Date.now(), nick = App.profile.Pseudonim;
     cfg = normalize(null);
-    const main = { Nick: nick, Plec: App.profile.Plec || '', Utworzono: now, Zaktualizowano: now, Ustawienia: cfg, H: {}, HM: '' };
+    const main = { Nick: nick, Plec: App.profile.Plec || '', Utworzono: now, Zaktualizowano: now, Ustawienia: { ...cfg, v: FORMAT }, H: {}, HM: '' };
     const ok = await App.run(async () => {   // wpis w bazie opisujący, co jest udostępniane + znacznik w profilu użytkownika
       await App.db.createPublic(uid(), main);
       await App.db.updateProfile(uid(), { ProfilPubliczny: true });

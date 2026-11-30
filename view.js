@@ -5,6 +5,9 @@
   'use strict';
 
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  // Wersja widoku (= obsługiwany format danych z share-panel.html). Pokazywana w stopce, żeby od razu było widać,
+  // czy przeglądarka nie używa starej kopii pliku. profil.js dociąga świeży plik, gdy dane są nowsze niż widok.
+  const VERSION = 2;
   const pad = n => String(n).padStart(2, '0');
   const fmtDate = ts => { const d = new Date(ts); return `${pad(d.getDate())}-${pad(d.getMonth() + 1)}-${d.getFullYear()}`; };
   const kg = n => Number(n).toFixed(1) + ' kg';
@@ -141,14 +144,25 @@
   // =====================================================================
   function mount({ nick, main, docs }) {
     const cfg = main.Ustawienia || {}, g = gender(main.Plec), t = k => tx(g, k), $ = id => document.getElementById(id), M = window.Mannequin;
+
+    // Błąd w jednej zakładce nie zostawia pustej strony – widać, co się stało
+    const guarded = (id, fn) => () => {
+      try { fn(); }
+      catch (e) {
+        console.error(e);
+        $('pub-' + id).innerHTML = `<div class="card"><div class="hint-bad">Nie udało się wyświetlić tej zakładki.</div><div class="muted" style="font-size:.8rem;margin-top:6px">Odśwież stronę (Ctrl+F5). Szczegóły: ${esc(e.message)} · widok v${VERSION}</div></div>`;
+      }
+    };
     document.title = `${t('title')} ${nick}`;
     $('pubTitle').textContent = document.title;
-    $('pubFoot').textContent = main.Zaktualizowano ? `${t('updated')} ${fmtDate(main.Zaktualizowano)}` : '';
+    $('pubFoot').textContent = (main.Zaktualizowano ? `${t('updated')} ${fmtDate(main.Zaktualizowano)} · ` : '') + `widok v${VERSION}`;
+    const stale = (main.Ustawienia?.v || 1) > VERSION ? 'Ta wersja widoku jest nieaktualna – odśwież stronę (Ctrl+F5).' : '';   // dane nowsze niż ten plik
 
     // tylko zakładki, które właściciel udostępnił (każda cała zakładka może być ukryta)
     const TABS = [['weight', t('navWeight')], ['body', t('navBody')], ['training', t('navTraining')]].filter(([id]) => cfg.tabs?.[id]);
-    if (!TABS.length) { $('pubMsg').textContent = t('nothing'); $('pubMsg').hidden = false; return; }
-    $('pubMsg').hidden = true;
+    if (!TABS.length) { $('pubMsg').textContent = stale || t('nothing'); $('pubMsg').hidden = false; return; }
+    $('pubMsg').hidden = !stale;
+    if (stale) $('pubMsg').textContent = stale;
     $('pubTabs').innerHTML = TABS.map(([id]) => `<section class="tab-content" id="pub-${id}"></section>`).join('');
     $('pubNav').hidden = false;
     $('pubNav').innerHTML = TABS.map(([id, label]) => `<button class="nav-item" data-nav="${id}"><svg viewBox="0 0 24 24">${ICON[id]}</svg>${label}</button>`).join('');
@@ -157,13 +171,13 @@
       .flatMap(k => docs[k].days || []).sort((a, b) => a.t - b.t);
     const st = { tab: TABS[0][0], open: new Set(), sel: days.length - 1, chip: null, muscle: null, shown: 30, level: new Map() };
 
-    function renderBody() {
+    const renderBody = guarded('body', () => {
       const el = $('pub-body'), parts = docs.body?.parts || [];
       el.innerHTML = bodyHtml(g, docs.body, st.open);
       el.querySelectorAll('canvas[data-chart]').forEach(cv => drawChart(cv, histOf(parts[+cv.dataset.chart])));
-    }
+    });
 
-    function renderTraining() {
+    const renderTraining = guarded('training', () => {
       const el = $('pub-training'), tr = cfg.training || {}, out = [`<h3 class="pub-head">🏋️ ${t('trainHead')}</h3>`];
       if (!days.length) out.push(`<div class="card muted center">${t('noTrain')}</div>`);
       else {
@@ -217,10 +231,10 @@
         const l = st.level.get(p.dataset.m) || 0;
         p.classList.toggle('on', l === 2); p.classList.toggle('on2', l === 1); p.classList.toggle('sel', p.dataset.m === st.muscle);
       });
-    }
+    });
 
     function render(id) {
-      if (id === 'weight') $('pub-weight').innerHTML = weightHtml(g, docs.weight);
+      if (id === 'weight') guarded('weight', () => { $('pub-weight').innerHTML = weightHtml(g, docs.weight); })();
       else if (id === 'body') renderBody();
       else if (id === 'training') renderTraining();
     }
@@ -260,5 +274,5 @@
     showTab(st.tab);
   }
 
-  window.PublicView = { mount, gender, tx, TX, weightHtml, bodyHtml, dayDetailHtml, recordsHtml, fmtDate, repsText };
+  window.PublicView = { VERSION, mount, gender, tx, TX, weightHtml, bodyHtml, dayDetailHtml, recordsHtml, fmtDate, repsText };
 })();
