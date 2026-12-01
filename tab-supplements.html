@@ -1,0 +1,283 @@
+<div class="card">
+  <div class="between">
+    <button class="btn-secondary arrow-btn" id="suPrev" data-sp="prev" aria-label="Poprzedni dzień">◀</button>
+    <div style="text-align:center"><strong id="suDate">-</strong><br><small class="muted" id="suDateSub"></small></div>
+    <button class="btn-secondary arrow-btn" id="suNext" data-sp="next" aria-label="Następny dzień">▶</button>
+  </div>
+  <button type="button" class="btn-secondary full mt" id="suToday" data-sp="today" hidden>Wróć do dzisiaj</button>
+</div>
+
+<!-- Sekcja 1: odznaczanie spożycia – karty tylko dla pór dnia, na które użytkownik ma suplementy -->
+<div id="suSlots" style="display:contents"></div>
+
+<!-- Sekcja 2: suma składników z odznaczonych suplementów danego dnia -->
+<div class="card">
+  <h2>💊 Podsumowanie składników</h2>
+  <div class="muted" id="suSumNote" style="font-size:.8rem"></div>
+  <div id="suSummary" class="stack mt"></div>
+</div>
+
+<!-- Sekcja 3: historia pojedynczego składnika -->
+<div class="card">
+  <h2>📈 Historia składnika</h2>
+  <div class="form-field">
+    <label>Składnik</label>
+    <select id="suIngSelect"></select>
+  </div>
+  <div class="segmented" id="suRange" role="group" aria-label="Zakres wykresu">
+    <button type="button" data-range="7" aria-pressed="false">7 dni</button>
+    <button type="button" class="active" data-range="30" aria-pressed="true">30 dni</button>
+    <button type="button" data-range="90" aria-pressed="false">90 dni</button>
+  </div>
+  <div class="stats-grid">
+    <div class="stat-box"><div class="stat-lbl">Średnio dziennie</div><div class="stat-val" id="suAvg">-</div></div>
+    <div class="stat-box"><div class="stat-lbl">Najwięcej</div><div class="stat-val" id="suMax">-</div><div class="stat-sub" id="suMaxDate"></div></div>
+    <div class="stat-box"><div class="stat-lbl">Dni z przyjęciem</div><div class="stat-val" id="suDays">-</div></div>
+  </div>
+  <div class="chart-box"><canvas id="suChart"></canvas></div>
+  <div class="muted" id="suChartNote" style="font-size:.8rem"></div>
+</div>
+
+<script>
+(() => {
+  const { util: U, data: D } = App;
+  const $ = id => document.getElementById(id);
+  const esc = U.esc;
+  const collator = new Intl.Collator('pl', { sensitivity: 'base', numeric: true });
+  const byName = (a, b) => collator.compare(a.name, b.name);
+
+  // ---------- pory dnia i jednostki ----------
+  const SLOTS = [
+    { id: 'rano', label: 'Rano', icon: '🌅' },
+    { id: 'popoludnie', label: 'Popołudnie', icon: '☀️' },
+    { id: 'wieczor', label: 'Wieczór', icon: '🌙' }
+  ];
+  const SLOT_IDS = SLOTS.map(s => s.id);
+  // f = ile jednostek podstawowej rodziny mieści się w tej jednostce (masa: gramy; CFU: sztuki). Rodziny sumujemy osobno –
+  // mg i g to ta sama rodzina (przeliczamy), ale j.m. i mg to już różne wielkości, których nie da się zsumować.
+  const UNITS = [
+    { id: 'g',    label: 'g',        fam: 'mass',   f: 1 },
+    { id: 'mg',   label: 'mg',       fam: 'mass',   f: 1e-3 },
+    { id: 'ug',   label: 'µg',       fam: 'mass',   f: 1e-6 },
+    { id: 'iu',   label: 'j.m.',     fam: 'iu',     f: 1 },
+    { id: 'ml',   label: 'ml',       fam: 'vol',    f: 1 },
+    { id: 'mld',  label: 'mld CFU',  fam: 'cfu',    f: 1e9 },
+    { id: 'mln',  label: 'mln CFU',  fam: 'cfu',    f: 1e6 },
+    { id: 'kcal', label: 'kcal',     fam: 'energy', f: 1 }
+  ];
+  const UNIT = Object.fromEntries(UNITS.map(u => [u.id, u]));
+  const FAM_LABEL = { mass: 'g / mg / µg', iu: 'j.m.', vol: 'ml', cfu: 'CFU', energy: 'kcal' };
+
+  // nazwa składnika do porównań: bez wielkości liter, spacji z brzegów i polskich znaków diakrytycznych
+  const norm = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/\s+/g, ' ');
+  const fmtNum = n => Number(Number(n).toPrecision(4)).toLocaleString('pl-PL', { maximumFractionDigits: 3 });
+  const ingFam = i => (i.a != null && UNIT[i.j]) ? UNIT[i.j].fam : 'none';
+  const ingKey = i => norm(i.n) + '|' + ingFam(i);
+  const fmtIng = i => i.a != null && UNIT[i.j] ? `${i.n} ${fmtNum(i.a)} ${UNIT[i.j].label}` : i.n;
+  const ingSummary = s => !s.ings.length ? 'brak składu'
+    : s.ings.slice(0, 4).map(fmtIng).join(', ') + (s.ings.length > 4 ? ` +${s.ings.length - 4}` : '');
+
+  // ---------- dane ----------
+  function parse(raw) {
+    D.supplements = raw.Suplementy.map(i => ({
+      id: i.id,
+      name: String(U.pick(i, 'Nazwa') ?? '').trim(),
+      slots: Array.isArray(i.Pory) ? SLOT_IDS.filter(id => i.Pory.includes(id)) : [],
+      ings: (Array.isArray(i.Skladniki) ? i.Skladniki : []).map(x => {
+        const a = x?.a == null || x.a === '' ? null : Number(x.a), j = UNIT[x?.j] ? x.j : '';
+        return { n: String(x?.n ?? '').trim(), a: Number.isFinite(a) && j ? a : null, j: Number.isFinite(a) && j ? j : '' };
+      }).filter(x => x.n),
+      created: Number(i.Dodano) || 0
+    })).filter(s => s.name);
+    // jeden dokument na dzień (id = data): lista kluczy "idSuplementu|pora"
+    D.suppDays = new Map(raw.SuplementyDni.map(d => [String(d.Data || d.id), new Set(Array.isArray(d.Wziete) ? d.Wziete : [])]));
+  }
+
+  // Odznaczone suplementy danego dnia: { s, n } – n to liczba pór, w których go wzięto (wzięty rano i wieczorem = 2 porcje)
+  function dayIntakes(date) {
+    const set = D.suppDays.get(date), out = [];
+    if (!set) return out;
+    for (const s of D.supplements) {
+      const n = s.slots.filter(sl => set.has(`${s.id}|${sl}`)).length;
+      if (n) out.push({ s, n });
+    }
+    return out;
+  }
+
+  // Sumowanie składników: ten sam składnik (wg nazwy) z różnych suplementów się dodaje; jednostki masy są przeliczane.
+  // Wielkości niezgodne (np. witamina D w µg i w j.m.) zostają osobnymi pozycjami. Składnik bez podanej ilości
+  // pokazujemy tylko wtedy, gdy ten sam składnik nie ma ilości w żadnym innym wziętym suplemencie.
+  function aggregate(intakes) {
+    const map = new Map();
+    for (const { s, n } of intakes) for (const ing of s.ings) {
+      const fam = ingFam(ing), nk = norm(ing.n), key = nk + '|' + fam;
+      const e = map.get(key) || map.set(key, { key, nk, name: ing.n, fam, base: 0, from: new Map() }).get(key);
+      if (fam !== 'none') e.base += ing.a * UNIT[ing.j].f * n;
+      e.from.set(s.name, (e.from.get(s.name) || 0) + n);
+    }
+    const quantified = new Set([...map.values()].filter(e => e.fam !== 'none').map(e => e.nk));
+    return [...map.values()].filter(e => e.fam !== 'none' || !quantified.has(e.nk)).sort(byName);
+  }
+
+  const unitsOf = fam => UNITS.filter(u => u.fam === fam).sort((a, b) => b.f - a.f);
+  // najbardziej czytelna jednostka dla wartości: największa, w której liczba jest >= 1 (1500 mg → 1,5 g; 0,5 mg → 500 µg)
+  const bestUnit = (fam, base) => { const us = unitsOf(fam); return us.find(u => base / u.f >= 1) || us[us.length - 1]; };
+  const fmtBase = (fam, base) => { const u = bestUnit(fam, base); return `${fmtNum(base / u.f)} ${u.label}`; };
+
+  // składniki z podaną ilością (do wykresu) – każda para „nazwa + rodzaj jednostki” osobno
+  function ingOptions() {
+    const m = new Map();
+    for (const s of D.supplements) for (const i of s.ings) {
+      if (ingFam(i) === 'none') continue;
+      const k = ingKey(i);
+      if (!m.has(k)) m.set(k, { key: k, name: i.n, fam: ingFam(i) });
+    }
+    return [...m.values()].sort(byName);
+  }
+
+  // ---------- data ----------
+  const today = () => U.iso(Date.now());
+  const shift = (d, n) => { const [y, m, dd] = d.split('-').map(Number); return U.iso(new Date(y, m - 1, dd + n).getTime()); };
+  const dayLabel = d => d === today() ? 'Dziś' : d === shift(today(), -1) ? 'Wczoraj' : U.fmtDate(d);
+  const state = { date: today(), range: 30 };
+
+  // ---------- sekcja 1: odznaczanie ----------
+  function renderSlots() {
+    const set = D.suppDays.get(state.date) || new Set(), supps = [...D.supplements].sort(byName);
+    if (!supps.length) {
+      $('suSlots').innerHTML = '<div class="card"><h2>💊 Suplementy</h2><div class="muted">Nie masz jeszcze żadnych suplementów. Dodaj pierwszy w Ustawienia → Suplementy.</div></div>';
+      return;
+    }
+    const cards = SLOTS.map(sl => {
+      const list = supps.filter(s => s.slots.includes(sl.id));
+      if (!list.length) return '';   // pory bez suplementów w ogóle się nie wyświetlają
+      const taken = list.filter(s => set.has(`${s.id}|${sl.id}`)).length;
+      return `<div class="card">
+        <div class="between"><h2 style="margin:0">${sl.icon} ${sl.label}</h2><span class="muted">${taken} z ${list.length}</span></div>
+        <div class="stack mt">${list.map(s => {
+          const on = set.has(`${s.id}|${sl.id}`);
+          return `<button type="button" class="supp-row${on ? ' on' : ''}" data-sp="toggle" data-id="${esc(s.id)}" data-slot="${sl.id}" aria-pressed="${on}">
+            <span class="supp-check">✓</span>
+            <span class="supp-text"><span class="supp-name">${esc(s.name)}</span><span class="supp-sub">${esc(ingSummary(s))}</span></span>
+          </button>`;
+        }).join('')}</div></div>`;
+    }).join('');
+    $('suSlots').innerHTML = cards || '<div class="card muted">Żaden suplement nie ma przypisanej pory dnia – ustaw ją w Ustawienia → Suplementy.</div>';
+  }
+
+  // ---------- sekcja 2: podsumowanie ----------
+  function renderSummary() {
+    const intakes = dayIntakes(state.date), agg = aggregate(intakes);
+    $('suSumNote').textContent = intakes.length
+      ? 'Suma z odznaczonych suplementów: ' + intakes.map(({ s, n }) => s.name + (n > 1 ? ` ×${n}` : '')).join(', ') + '. Powtarzające się składniki są sumowane.'
+      : '';
+    $('suSummary').innerHTML = agg.length ? agg.map(e => `
+      <div class="data-item col">
+        <div class="between"><span>${esc(e.name)}</span><strong class="accent">${e.fam === 'none' ? 'ilość nieokreślona' : fmtBase(e.fam, e.base)}</strong></div>
+        <small class="muted">z: ${[...e.from].map(([n, c]) => esc(n) + (c > 1 ? ` ×${c}` : '')).join(', ')}</small>
+      </div>`).join('') : '<div class="muted">Nic nie odznaczono tego dnia.</div>';
+  }
+
+  // ---------- sekcja 3: historia składnika ----------
+  function series(key, days) {
+    return days.map(d => { const e = aggregate(dayIntakes(d)).find(x => x.key === key); return e ? e.base : 0; });
+  }
+
+  // wykres słupkowy: suma składnika na dzień
+  function draw(dates, vals, unit) {
+    const canvas = $('suChart'), w = canvas.parentElement.clientWidth;
+    if (!w) return;
+    const h = 180, dpr = window.devicePixelRatio || 1, ctx = canvas.getContext('2d');
+    canvas.width = w * dpr; canvas.height = h * dpr; canvas.style.height = h + 'px';
+    ctx.scale(dpr, dpr);
+    const c = { bar: U.css('--primary'), muted: U.css('--text-muted'), grid: U.css('--card-border') };
+    const L = 42, R = 8, T = 14, B = 22, n = vals.length, slot = (w - L - R) / n, bw = Math.max(1.5, Math.min(26, slot * .7));
+    const max = (Math.max(...vals) / unit.f) || 1, avg = vals.reduce((a, b) => a + b, 0) / n / unit.f;
+    const Y = v => T + (1 - v / (max * 1.1)) * (h - T - B);
+    ctx.strokeStyle = c.grid; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(L, h - B); ctx.lineTo(w - R, h - B); ctx.stroke();
+    ctx.fillStyle = c.bar;
+    vals.forEach((v, i) => { if (v > 0) { const y = Y(v / unit.f); ctx.fillRect(L + slot * i + (slot - bw) / 2, y, bw, h - B - y); } });
+    ctx.setLineDash([5, 4]); ctx.strokeStyle = c.muted;
+    ctx.beginPath(); ctx.moveTo(L, Y(avg)); ctx.lineTo(w - R, Y(avg)); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = c.muted; ctx.font = '11px sans-serif'; ctx.textBaseline = 'middle'; ctx.textAlign = 'right';
+    ctx.fillText(fmtNum(max), L - 5, Y(max)); ctx.fillText('0', L - 5, h - B);
+    ctx.textBaseline = 'top'; ctx.textAlign = 'left'; ctx.fillText(U.fmtDate(dates[0]).slice(0, 5), L, h - B + 6);
+    ctx.textAlign = 'right'; ctx.fillText(U.fmtDate(dates[n - 1]).slice(0, 5), w - R, h - B + 6);
+  }
+
+  function renderChart() {
+    const opts = ingOptions(), sel = $('suIngSelect');
+    const key = opts.some(o => o.key === sel.value) ? sel.value : (opts[0]?.key ?? '');
+    sel.innerHTML = opts.map(o => `<option value="${esc(o.key)}">${esc(o.name)} (${FAM_LABEL[o.fam]})</option>`).join('');
+    sel.value = key;
+    ['suAvg', 'suMax', 'suDays'].forEach(id => { $(id).textContent = '-'; });
+    $('suMaxDate').textContent = '';
+    if (!key) {
+      $('suChartNote').textContent = 'Dodaj suplementy ze składnikami i ilościami (Ustawienia → Suplementy), aby zobaczyć wykres.';
+      const cv = $('suChart'); cv.getContext('2d')?.clearRect?.(0, 0, cv.width, cv.height);
+      return;
+    }
+    const fam = opts.find(o => o.key === key).fam;
+    const dates = Array.from({ length: state.range }, (_, i) => shift(today(), i - state.range + 1)), vals = series(key, dates);
+    const maxV = Math.max(...vals), unit = bestUnit(fam, maxV > 0 ? maxV : 1), n = vals.length;
+    const maxI = vals.indexOf(maxV), taken = vals.filter(v => v > 0).length;
+    $('suAvg').textContent = fmtBase(fam, vals.reduce((a, b) => a + b, 0) / n);
+    $('suMax').textContent = maxV > 0 ? fmtBase(fam, maxV) : '-';
+    $('suMaxDate').textContent = maxV > 0 ? U.fmtDate(dates[maxI]) : '';
+    $('suDays').textContent = `${taken} z ${n}`;
+    $('suChartNote').textContent = `Suma składnika na dzień (${unit.label}) z odznaczonych suplementów; linia przerywana to średnia. Zmiana składu suplementu dotyczy także dni minionych.`;
+    draw(dates, vals, unit);
+  }
+
+  function render() {
+    const t = today();
+    if (state.date > t) state.date = t;
+    $('suDate').textContent = dayLabel(state.date);
+    const [y, m, d] = state.date.split('-').map(Number);
+    $('suDateSub').textContent = new Date(y, m - 1, d).toLocaleDateString('pl-PL', { weekday: 'long', day: 'numeric', month: 'long' });
+    $('suToday').hidden = state.date === t;
+    $('suNext').disabled = state.date >= t;   // nie odznaczamy przyszłości
+    $('suRange').querySelectorAll('button').forEach(b => {
+      b.classList.toggle('active', +b.dataset.range === state.range);
+      b.setAttribute('aria-pressed', +b.dataset.range === state.range);
+    });
+    renderSlots(); renderSummary(); renderChart();
+  }
+
+  // ---------- odznaczanie: od razu w widoku, zapis atomowy w tle (arrayUnion/arrayRemove), kolejka na pozycję ----------
+  const chain = {};
+  async function toggle(id, slot) {
+    const date = state.date, key = `${id}|${slot}`;
+    if (date > today()) return;
+    const set = D.suppDays.get(date) || D.suppDays.set(date, new Set()).get(date), on = !set.has(key);
+    on ? set.add(key) : set.delete(key);
+    App.invalidate();
+    const ck = date + '#' + key;   // szybkie klikanie tej samej pozycji nie miesza kolejności zapisów
+    chain[ck] = (chain[ck] || Promise.resolve()).then(() =>
+      App.run(() => App.db.setTaken(date, key, on), () => { on ? set.delete(key) : set.add(key); }));
+    await chain[ck];
+  }
+
+  function init() {
+    D.suppDays = D.suppDays || new Map();
+    $('tab-supplements').addEventListener('click', e => {
+      const t = e.target;
+      const range = t.closest('[data-range]');
+      if (range) { state.range = +range.dataset.range; return renderChart(); }
+      const b = t.closest('[data-sp]');
+      if (!b || b.disabled) return;
+      const a = b.dataset.sp;
+      if (a === 'toggle') toggle(b.dataset.id, b.dataset.slot);
+      else if (a === 'prev') { state.date = shift(state.date, -1); render(); }
+      else if (a === 'next') { if (state.date < today()) { state.date = shift(state.date, 1); render(); } }
+      else if (a === 'today') { state.date = today(); render(); }
+    });
+    $('suIngSelect').addEventListener('change', renderChart);
+  }
+
+  // pomocniki dla panelu w Ustawieniach (suplementy-panel.html)
+  App.suppl = { SLOTS, UNITS, UNIT, FAM_LABEL, norm, ingKey, fmtNum, fmtIng, ingSummary, dayIntakes, aggregate, ingOptions, fmtBase, series };
+  App.register('supplements', { collections: ['Suplementy', 'SuplementyDni'], parse, init, render });
+})();
+</script>

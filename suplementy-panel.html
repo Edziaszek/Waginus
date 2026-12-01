@@ -1,0 +1,164 @@
+<!-- Panel „Suplementy” (Ustawienia). Wczytywany na żądanie przez App.loadFragment po wejściu w podzakładkę.
+     Jednostki, pory dnia i pomocniki pochodzą z zakładki Suplementy (App.suppl). -->
+<div id="supplRoot"></div>
+<datalist id="ingNames"></datalist>
+
+<script>
+(() => {
+  const { util: U, data: D } = App;
+  const $ = id => document.getElementById(id);
+  const esc = U.esc;
+  const S = App.suppl;
+  const collator = new Intl.Collator('pl', { sensitivity: 'base', numeric: true });
+  const MAX_INGS = 40;
+
+  // Podpowiedzi nazw składników (żeby ten sam składnik w różnych suplementach nazywał się tak samo i się sumował)
+  const COMMON = ['Witamina A', 'Witamina B1 (tiamina)', 'Witamina B2 (ryboflawina)', 'Witamina B3 (niacyna)', 'Witamina B5', 'Witamina B6',
+    'Witamina B7 (biotyna)', 'Witamina B9 (kwas foliowy)', 'Witamina B12', 'Witamina C', 'Witamina D3', 'Witamina E', 'Witamina K2',
+    'Magnez', 'Cynk', 'Żelazo', 'Wapń', 'Potas', 'Selen', 'Jod', 'Miedź', 'Chrom', 'Mangan', 'Omega-3', 'EPA', 'DHA', 'Kreatyna',
+    'Kofeina', 'L-karnityna', 'BCAA', 'Kolagen', 'Koenzym Q10', 'Melatonina', 'Ashwagandha', 'Probiotyk', 'Błonnik', 'Białko'];
+
+  // ---------- HTML formularza (ten sam przy dodawaniu i edycji) ----------
+  const unitOptions = cur => S.UNITS.map(u => `<option value="${u.id}"${u.id === (cur || 'mg') ? ' selected' : ''}>${u.label}</option>`).join('');
+  const ingRow = (i = {}) => `<div class="ing-row">
+      <input type="text" class="ing-name" list="ingNames" maxlength="60" autocomplete="off" placeholder="Składnik (np. Witamina C)" value="${esc(i.n ?? '')}">
+      <input type="number" class="ing-amount" min="0" step="any" inputmode="decimal" placeholder="Ilość (opcjonalnie)" value="${i.a != null ? i.a : ''}">
+      <select class="ing-unit" aria-label="Jednostka">${unitOptions(i.j)}</select>
+      <button type="button" class="btn-danger ing-del" data-su="del-ing" aria-label="Usuń składnik">×</button>
+    </div>`;
+  const slotButtons = on => S.SLOTS.map(sl => {
+    const sel = on.includes(sl.id);
+    return `<button type="button" class="m-chip ${sel ? 's2' : 's0'} su-slot" style="flex:1" data-su="slot" data-slot="${sl.id}" data-on="${sel ? 1 : 0}" aria-pressed="${sel}">${sl.icon} ${sl.label}</button>`;
+  }).join('');
+  const formHtml = (s = {}) => `
+    <input type="text" class="su-name" maxlength="80" placeholder="Nazwa suplementu" value="${esc(s.name ?? '')}" style="width:100%">
+    <label class="mt">Pora dnia (możesz wybrać kilka)</label>
+    <div class="btn-row">${slotButtons(s.slots || [])}</div>
+    <label class="mt">Skład (na jedną porcję = jedno odznaczenie)</label>
+    <div class="su-ings stack">${(s.ings?.length ? s.ings : [{}]).map(ingRow).join('')}</div>
+    <button type="button" class="btn-secondary full mt" data-su="add-ing">+ Dodaj składnik</button>`;
+
+  // ---------- odczyt i walidacja ----------
+  function readForm(form) {
+    return {
+      name: form.querySelector('.su-name').value,
+      slots: [...form.querySelectorAll('.su-slot')].filter(b => b.dataset.on === '1').map(b => b.dataset.slot),
+      ings: [...form.querySelectorAll('.ing-row')].map(r => ({
+        n: r.querySelector('.ing-name').value, a: r.querySelector('.ing-amount').value, j: r.querySelector('.ing-unit').value
+      }))
+    };
+  }
+
+  // Zwraca { error } albo { rec, fields }: rec to wpis lokalny, fields – dokument do bazy (bez tablic w tablicach i bez undefined)
+  function validate(raw, ownId) {
+    const name = String(raw.name).trim();
+    if (!name) return { error: 'Podaj nazwę suplementu.' };
+    if (D.supplements.some(s => s.id !== ownId && S.norm(s.name) === S.norm(name))) return { error: 'Suplement o takiej nazwie już istnieje.' };
+    const slots = S.SLOTS.map(s => s.id).filter(id => raw.slots.includes(id));
+    if (!slots.length) return { error: 'Wybierz co najmniej jedną porę dnia (rano, popołudnie lub wieczór).' };
+    const ings = [];
+    for (const r of raw.ings) {
+      const n = String(r.n).trim(), aRaw = String(r.a).trim().replace(',', '.');
+      if (!n && !aRaw) continue;   // pusty wiersz
+      if (!n) return { error: 'Składnik z podaną ilością musi mieć nazwę.' };
+      if (aRaw === '') { ings.push({ n, a: null, j: '' }); continue; }   // składnik bez określonej ilości
+      const a = Number(aRaw);
+      if (!Number.isFinite(a) || a < 0) return { error: `Niepoprawna ilość składnika „${n}”.` };
+      if (!S.UNIT[r.j]) return { error: `Wybierz jednostkę składnika „${n}”.` };
+      ings.push({ n, a, j: r.j });
+    }
+    if (ings.length > MAX_INGS) return { error: `Maksymalnie ${MAX_INGS} składników w jednym suplemencie.` };
+    return {
+      rec: { name, slots, ings },
+      fields: { Nazwa: name, Pory: slots, Skladniki: ings.map(i => i.a == null ? { n: i.n } : { n: i.n, a: i.a, j: i.j }) }
+    };
+  }
+
+  // ---------- rysowanie ----------
+  const slotText = s => s.slots.map(id => S.SLOTS.find(x => x.id === id)?.label).filter(Boolean).join(' · ') || 'bez pory dnia';
+
+  function renderNew() { $('supplNew').innerHTML = `<h2>Nowy suplement</h2>${formHtml({})}
+    <button type="button" class="btn-primary full mt" data-su="create" data-done="Dodano">Dodaj suplement</button>
+    <div class="muted mt" style="font-size:.8rem">Używaj tych samych nazw składników w różnych suplementach (np. „Witamina C”) – aplikacja zsumuje je automatycznie. Ilość podaj na jedną porcję; możesz ją pominąć, jeśli jej nie znasz.</div>`; }
+
+  function renderList() {
+    const list = [...D.supplements].sort((a, b) => collator.compare(a.name, b.name));
+    $('supplList').innerHTML = list.map(s => `
+      <div class="edit-item col">
+        <div class="between">
+          <span><strong>${esc(s.name)}</strong><br><small class="muted">${esc(slotText(s))}</small><br><small class="muted">${esc(S.ingSummary(s))}</small></span>
+          <div class="btn-row">
+            <button type="button" class="btn-secondary" data-su="edit" data-id="${esc(s.id)}">Edytuj</button>
+            <button type="button" class="btn-danger" data-su="del" data-id="${esc(s.id)}">Usuń</button>
+          </div>
+        </div>
+        <div class="edit-panel su-form" hidden>${formHtml(s)}
+          <button type="button" class="btn-primary full mt" data-su="save" data-id="${esc(s.id)}">Zapisz zmiany</button>
+        </div>
+      </div>`).join('') || '<div class="muted center">Nie dodano jeszcze żadnych suplementów.</div>';
+  }
+
+  function render() {
+    const root = $('supplRoot');
+    if (!$('supplNew')) {   // szkielet tylko raz – dzięki temu odświeżenia listy nie kasują wpisywanego formularza
+      root.innerHTML = '<div class="card su-form" id="supplNew"></div><div class="card"><h2>Twoje suplementy</h2><div id="supplList" class="edit-list" style="max-height:none"></div></div>';
+      renderNew();
+    }
+    const names = new Map();
+    for (const s of D.supplements) for (const i of s.ings) names.set(S.norm(i.n), i.n);
+    for (const n of COMMON) if (!names.has(S.norm(n))) names.set(S.norm(n), n);
+    $('ingNames').innerHTML = [...names.values()].sort((a, b) => collator.compare(a, b)).map(n => `<option value="${esc(n)}">`).join('');
+    renderList();
+  }
+
+  // ---------- operacje (od razu w widoku, w bazie w tle; przy błędzie zmiana jest cofana) ----------
+  async function create(btn) {
+    const v = validate(readForm(btn.closest('.su-form')));
+    if (v.error) { alert(v.error); return; }
+    const now = Date.now(), rec = { id: undefined, ...v.rec, created: now };
+    D.supplements.push(rec); App.invalidate();
+    const id = await App.run(() => App.db.addData('Suplementy', { ...v.fields, Dodano: now }), () => U.drop(D.supplements, rec), btn);
+    if (id) rec.id = id;
+    renderNew();
+  }
+
+  async function save(btn) {
+    const id = btn.dataset.id, rec = D.supplements.find(s => s.id === id);
+    if (!rec) return;
+    const v = validate(readForm(btn.closest('.su-form')), id);
+    if (v.error) { alert(v.error); return; }
+    const old = { name: rec.name, slots: rec.slots, ings: rec.ings };
+    Object.assign(rec, v.rec); App.invalidate();
+    await App.run(() => App.db.updateData('Suplementy', id, v.fields), () => { Object.assign(rec, old); });
+  }
+
+  async function remove(id) {
+    const i = D.supplements.findIndex(s => s.id === id);
+    if (i < 0 || !confirm(`Usunąć suplement „${D.supplements[i].name}”? Dotychczasowe odznaczenia tego suplementu przestaną być wliczane do sum.`)) return;
+    const [rec] = D.supplements.splice(i, 1);
+    App.invalidate();
+    await App.run(() => App.db.deleteData('Suplementy', id), () => { D.supplements.splice(i, 0, rec); });
+  }
+
+  // ---------- zdarzenia ----------
+  $('supplRoot').addEventListener('click', e => {
+    const b = e.target.closest('[data-su]');
+    if (!b) return;
+    const a = b.dataset.su;
+    if (a === 'slot') {   // wielokrotny wybór pory dnia
+      const on = b.dataset.on !== '1';
+      b.dataset.on = on ? '1' : '0';
+      b.className = `m-chip ${on ? 's2' : 's0'} su-slot`;
+      b.setAttribute('aria-pressed', on);
+    }
+    else if (a === 'add-ing') b.closest('.su-form').querySelector('.su-ings').insertAdjacentHTML('beforeend', ingRow());
+    else if (a === 'del-ing') b.closest('.ing-row').remove();
+    else if (a === 'create') create(b);
+    else if (a === 'edit') { const p = b.closest('.edit-item').querySelector('.su-form'); p.hidden = !p.hidden; }
+    else if (a === 'save') save(b);
+    else if (a === 'del') remove(b.dataset.id);
+  });
+
+  App.supplPanel = { render, validate, readForm, create, save, remove };
+})();
+</script>
